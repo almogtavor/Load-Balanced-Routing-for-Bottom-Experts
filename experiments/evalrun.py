@@ -8,19 +8,25 @@ any difference has to clear.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 
-# GSM8K's 5-shot prompt runs past serve_run's default context; `or`, since the job exports "".
-os.environ["MAX_LEN"] = os.environ.get("MAX_LEN") or "4096"
+# No output cap: serve the model's full context (`or`, since the job exports "") and let lm-eval
+# generate up to it, keeping PROMPT_ROOM tokens for the prompt; lm-eval's own default is 256 new tokens.
+_cfg = json.load(open(os.path.join(os.environ.get("MODEL", ""), "config.json")))
+os.environ["MAX_LEN"] = os.environ.get("MAX_LEN") or str(_cfg.get("text_config", _cfg)["max_position_embeddings"])
+# serve_run would otherwise size the step budget to the whole context; 0 is launch.sh's "unset".
+if os.environ.get("BATCH_TOK", "0") == "0":
+    os.environ["BATCH_TOK"] = "8192"
+PROMPT_ROOM = 4096
 import serve_run as S  # noqa: E402
 
 TASKS = os.environ.get("EVAL_TASKS") or "gsm8k,hellaswag,mmlu"
 LIMIT = os.environ.get("EVAL_LIMIT")
 # Gemma-4-26B is instruction-tuned only: plain completions score it at ~44 on GSM8K.
 CHAT = os.environ.get("EVAL_CHAT")
-# MATH-500 needs room to finish its solutions: "max_gen_toks=2048" with MAX_LEN=8192.
 GEN = os.environ.get("EVAL_GEN_KWARGS")
 
 
@@ -41,8 +47,8 @@ def main() -> None:
         subprocess.run([
             py, "-m", "lm_eval", "--model", "local-completions",
             "--model_args", f"model={S.MODEL},base_url={S.URL}/v1/completions,num_concurrent=128,"
-                            f"max_retries=3,tokenized_requests={bool(CHAT)},tokenizer={S.MODEL},"
-                            f"max_length={S.MAX_LEN}",
+                            f"max_retries=3,timeout=86400,tokenized_requests={bool(CHAT)},tokenizer={S.MODEL},"
+                            f"max_length={S.MAX_LEN},max_gen_toks={S.MAX_LEN - PROMPT_ROOM}",
             "--tasks", TASKS, "--include_path", os.path.join(os.path.dirname(__file__), "tasks"),
             "--log_samples", "--output_path", str(out),
             *(["--limit", LIMIT] if LIMIT else []), *(["--gen_kwargs", GEN] if GEN else []),

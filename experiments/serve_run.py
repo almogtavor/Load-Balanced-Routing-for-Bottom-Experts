@@ -29,6 +29,7 @@ import os
 import pathlib
 import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -61,6 +62,20 @@ BATCH_TOK = int(os.environ.get("BATCH_TOK") or 0) or max(MAX_LEN, 2048)
 REPEATS = int(os.environ.get("REPEATS", 6))
 WARMUP = int(os.environ.get("WARMUP") or 0)          # untimed repeats before the timed ones
 EPLB_STEPS = int(os.environ.get("EPLB_STEPS") or 100)
+# The load window, when it should differ from the interval: an interval longer than the run
+# freezes EPLB on its initial map, and a window that long would not fit in memory.
+EPLB_WINDOW = int(os.environ.get("EPLB_WINDOW") or EPLB_STEPS)
+# `EPLB_LOG=1`: log the balancedness every step, at the cost of a GPU sync and an all-reduce a
+# step, so off (vLLM's default) for throughput.
+EPLB_LOG = os.environ.get("EPLB_LOG") == "1"
+# `text`: every repeat is a fresh batch of real-text windows from `textpool.py`'s pool, the same
+# batches for every setting; random ids route unlike text, and one batch repeated is a load
+# EPLB learns once. Unset: the fixed random-id batch every earlier run used.
+PROMPTS = os.environ.get("PROMPTS", "")
+# `SHIFT=w:t`: with `text`, warm-up windows from the pool's part `w` and timed ones from part `t`
+# (0 prose, 1 chat, 2 code; `textpool.py`'s order), a traffic mix that changes under EPLB.
+SHIFT = os.environ.get("SHIFT", "")
+POOL = os.environ.get("POOL", "/tmp/textpool.npy")
 PORT = int(os.environ.get("PORT", 8077))
 # Engine load with DeepEP buffers and no CUDA graphs is slow, and a job that silently waits
 # forever on a server that died is worse than one that fails.
@@ -82,10 +97,14 @@ def cmdline() -> list[str]:
     # `eplb`: default routing with vLLM's EPLB, the baseline that balances by replicating and
     # moving experts instead of rerouting tokens. A short window and interval, so it rebalances
     # during the untimed warm-up repeats of a run this short.
-    # `-with-eplb`: a routing setting stacked on the same EPLB.
-    if SETTING.startswith("eplb") or SETTING.endswith("-with-eplb"):
+    # `-with-eplb`: a routing setting stacked on the same EPLB; `-with-eplb-ranks` also has its
+    # load penalty count EPLB's placement rather than the expert blocks. `-replicas` on either
+    # sends each pick to its expert's copy on the least loaded rank, not the hashed one.
+    # `-default-load` has EPLB rebalance by default routing's load, not by the rewritten picks.
+    core = SETTING.removesuffix("-default-load").removesuffix("-replicas")
+    if core.startswith("eplb") or core.endswith(("-with-eplb", "-with-eplb-ranks")):
         cmd += ["--enable-eplb", "--eplb-config", json.dumps({
-            "window_size": EPLB_STEPS, "step_interval": EPLB_STEPS, "log_balancedness": True,
+            "window_size": EPLB_WINDOW, "step_interval": EPLB_STEPS, "log_balancedness": EPLB_LOG,
             "num_redundant_experts": int(os.environ.get("EPLB_REDUNDANT", 16))})]
         os.environ["PLACEMENT_EPLB"] = "1"  # the plugin wires Gemma-4's MoE layers into EPLB
     return cmd
@@ -140,11 +159,24 @@ def post(prompt: list[int]) -> int:
         return json.load(r)["usage"]["completion_tokens"]
 
 
-def throughput(prompts: list[list[int]], repeats: int = REPEATS) -> list[dict]:
-    """Wall-clock for a fixed amount of work, all requests in flight at once."""
+def text_batches(n: int, seed: int, part: int | None = None) -> list[list[list[int]]]:
+    """`n` batches of `N_REQ` windows at seeded offsets into the real-text pool, built once per pod.
+    `part` keeps to one of the pool's three equal parts."""
+    if not os.path.exists(POOL):
+        subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("textpool.py"))], check=True)
+    ids = np.load(POOL).astype(np.int64)
+    if part is not None:
+        ids = np.array_split(ids, 3)[part]
+    rng = np.random.default_rng(seed)
+    return [[ids[o : o + PROMPT_LEN].tolist() for o in rng.integers(0, len(ids) - PROMPT_LEN, N_REQ)]
+            for _ in range(n)]
+
+
+def throughput(batches: list[list[list[int]]]) -> list[dict]:
+    """Wall-clock for a fixed amount of work per batch, all requests in flight at once."""
     out = []
     with cf.ThreadPoolExecutor(max_workers=N_REQ) as ex:
-        for r in range(repeats):
+        for r, prompts in enumerate(batches):
             t0 = time.perf_counter()
             n_out = sum(ex.map(post, prompts))
             dt = time.perf_counter() - t0
@@ -162,18 +194,24 @@ def setting_env() -> tuple[int | None, float, float]:
 
     `base*` and `eplb` are default routing. Otherwise the name is
     `keep<k>[-fullmass<m>|-mass<m>][-penalty<p>][-sampled[-tau<t>]][-from-top<r>][-prefill-only]`
-    `[-any-rank][-coact[-loaded]-slack<x>][-with-eplb]`, e.g. `keep4-penalty8` or
+    `[-any-rank][-coact[-loaded]-slack<x>][-with-eplb[-ranks]][-replicas][-default-load]`, e.g. `keep4-penalty8` or
     `keep1-mass0.6-penalty8-any-rank`, so one filename still identifies the run.
     """
     import re
 
-    if SETTING.startswith(("base", "eplb")):
+    os.environ["PLACEMENT_EPLB_DEFAULT_LOAD"] = "1" if SETTING.endswith("-default-load") else "0"
+    setting = SETTING.removesuffix("-default-load")
+    os.environ["PLACEMENT_EPLB_REPLICAS"] = "1" if setting.endswith("-replicas") else "0"
+    setting = setting.removesuffix("-replicas")
+    if setting.startswith(("base", "eplb")):
         for v in ("PLACEMENT_KEEP", "PLACEMENT_LOAD_PENALTY", "PLACEMENT_MASS", "PLACEMENT_MASS_NORM",
-                  "PLACEMENT_TAU", "PLACEMENT_RANGE", "PLACEMENT_PREFILL_ONLY", "PLACEMENT_ANY_RANK",
-                  "PLACEMENT_COACT", "PLACEMENT_COACT_LOAD"):
+                  "PLACEMENT_TAU", "PLACEMENT_RANGE", "PLACEMENT_PREFILL_ONLY", "PLACEMENT_ANY_RANK", "PLACEMENT_NEW_RANK_COST",
+                  "PLACEMENT_DISTINCT_COST",
+                  "PLACEMENT_COACT", "PLACEMENT_COACT_LOAD", "PLACEMENT_EPLB_RANKS"):
             os.environ.pop(v, None)
         return None, 0.0, 0.0
-    s = SETTING.removesuffix("-with-eplb")  # EPLB itself is set on the command line
+    os.environ["PLACEMENT_EPLB_RANKS"] = "1" if setting.endswith("-with-eplb-ranks") else "0"
+    s = setting.removesuffix("-ranks").removesuffix("-with-eplb")  # EPLB is on the command line
     # `-coact-slack<x>`: the tail's ranks from the co-activation placement built at that slack
     # (`coact_place.py`). `-coact-loaded-slack<x>`: the experts are also loaded in that placement.
     s, loaded, slack = s.partition("-coact-loaded-slack")
@@ -182,6 +220,12 @@ def setting_env() -> tuple[int | None, float, float]:
     os.environ["PLACEMENT_COACT_LOAD"] = "1" if loaded else "0"
     os.environ["PLACEMENT_COACT"] = (f"runs/coact_{os.environ.get('COACT_TAG', 'mix')}-slack{slack}.npy"
                                      if slack else "")
+    # `-distinct-cost<x>`: DEAR, `x` more for an expert the tile has not picked yet.
+    s, _, cost = s.partition("-distinct-cost")
+    os.environ["PLACEMENT_DISTINCT_COST"] = cost or "0"
+    # `-new-rank-cost<x>`: the any-rank tail, with `x` more for a rank the token is not yet sent to.
+    s, _, cost = s.partition("-new-rank-cost")
+    os.environ["PLACEMENT_NEW_RANK_COST"] = cost or "0"
     # `-any-rank`: the tail from every rank, picked by the load penalty alone.
     os.environ["PLACEMENT_ANY_RANK"] = "1" if "-any-rank" in s else "0"
     s = s.replace("-any-rank", "")
@@ -215,14 +259,18 @@ def main() -> None:
 
     # Fixed token ids rather than text, seeded: the batch has to
     # be identical across settings, and a prompt that tokenizes differently would not be.
-    rng = np.random.default_rng(0)
-    prompts = rng.integers(1, 100000, size=(N_REQ, PROMPT_LEN)).tolist()
+    if PROMPTS == "text":
+        w, t = (int(x) for x in SHIFT.split(":")) if SHIFT else (None, None)
+        warmup, timed = text_batches(WARMUP, seed=1, part=w), text_batches(REPEATS, seed=0, part=t)
+    else:
+        prompts = np.random.default_rng(0).integers(1, 100000, size=(N_REQ, PROMPT_LEN)).tolist()
+        warmup, timed = [prompts] * WARMUP, [prompts] * REPEATS
 
     p = serve()
     try:
         if WARMUP:
-            throughput(prompts, WARMUP)
-        tp = throughput(prompts)
+            throughput(warmup)
+        tp = throughput(timed)
     finally:
         kill(p)
     # Early repeats pay for CUDA graph capture and the first all-to-all handshake, which is a
@@ -244,9 +292,10 @@ def main() -> None:
         "tag": TAG, "model": MODEL, "setting": SETTING, "keep": keep, "load_penalty": load_penalty, "mass": mass,
         "n_gpus": N_GPUS,
         "vllm": __import__("vllm").__version__, "a2a": A2A, "dp": DP, "tp": N_GPUS // DP,
-        "ep_size": N_GPUS,
+        "ep_size": N_GPUS, "eplb_steps": EPLB_STEPS, "eplb_window": EPLB_WINDOW, "eplb_log": EPLB_LOG,
+        "eplb_redundant": int(os.environ.get("EPLB_REDUNDANT", 16)),
         "n_req": N_REQ, "prompt_len": PROMPT_LEN, "gen_len": GEN_LEN,
-        "batch_tok": BATCH_TOK, "max_len": MAX_LEN,
+        "batch_tok": BATCH_TOK, "max_len": MAX_LEN, "prompts": PROMPTS or "random", "shift": SHIFT,
         "throughput": tp, "warm_tok_per_s": [r["out_tok_per_s"] for r in warm],
         "out_tok_per_s": med("out_tok_per_s"),
         # Prefill is `PROMPT_LEN / GEN_LEN` times the token volume of decode but only enters
@@ -265,7 +314,8 @@ def _check() -> None:
         SETTING = name
         r = setting_env()
         return r, {k: os.environ.get("PLACEMENT_" + k) for k in
-                   ("KEEP", "MASS_NORM", "TAU", "RANGE", "PREFILL_ONLY", "ANY_RANK", "COACT", "COACT_LOAD")}
+                   ("KEEP", "MASS_NORM", "TAU", "RANGE", "PREFILL_ONLY", "ANY_RANK", "COACT", "COACT_LOAD",
+                    "EPLB_RANKS", "NEW_RANK_COST", "DISTINCT_COST", "EPLB_REPLICAS", "EPLB_DEFAULT_LOAD")}
 
     assert env("base")[0] == (None, 0.0, 0.0)
     r, e = env("keep1-mass0.6-penalty8-any-rank")
@@ -276,10 +326,25 @@ def _check() -> None:
     assert env("keep6-sampled-tau0.5-from-top32")[1]["TAU"] == "0.5"
     r, e = env("keep4-penalty8-prefill-only-with-eplb")
     assert r == (4, 8.0, 0.0) and e["PREFILL_ONLY"] == "1" and e["TAU"] == "0", e
+    r, e = env("keep4-penalty8-any-rank-with-eplb-ranks")
+    assert r == (4, 8.0, 0.0) and e["EPLB_RANKS"] == "1" and e["ANY_RANK"] == "1", e
+    assert env("keep4-penalty8-any-rank-with-eplb")[1]["EPLB_RANKS"] == "0"
+    r, e = env("keep4-penalty8-any-rank-new-rank-cost1-with-eplb-ranks")
+    assert r == (4, 8.0, 0.0) and e["ANY_RANK"] == "1" and e["NEW_RANK_COST"] == "1", e
+    assert env("keep4-penalty8-any-rank")[1]["NEW_RANK_COST"] == "0"
+    r, e = env("keep4-any-rank-distinct-cost2")
+    assert r == (4, 0.0, 0.0) and e["ANY_RANK"] == "1" and e["DISTINCT_COST"] == "2", e
+    assert env("keep4-penalty8-any-rank")[1]["DISTINCT_COST"] == "0"
+    r, e = env("keep4-penalty8-any-rank-with-eplb-ranks-replicas")
+    assert r == (4, 8.0, 0.0) and e["EPLB_RANKS"] == "1" and e["EPLB_REPLICAS"] == "1", e
+    assert env("eplb-replicas") == ((None, 0.0, 0.0), {**env("eplb")[1], "EPLB_REPLICAS": "1"})
+    r, e = env("keep4-penalty8-any-rank-with-eplb-ranks-default-load")
+    assert r == (4, 8.0, 0.0) and e["EPLB_RANKS"] == "1" and e["EPLB_DEFAULT_LOAD"] == "1", e
+    assert e["EPLB_REPLICAS"] == "0" and env("eplb")[1]["EPLB_DEFAULT_LOAD"] == "0", e
     r, e = env("keep1-mass0.6-penalty8-coact-loaded-slack0.02")
     assert e["COACT"] == "runs/coact_mix-slack0.02.npy" and e["COACT_LOAD"] == "1", e
     print("serve_run: setting names ok")
 
 
 if __name__ == "__main__":
-    _check() if "--check" in __import__("sys").argv else main()
+    _check() if "--check" in sys.argv else main()

@@ -24,11 +24,18 @@ a learned per-expert output scale, which the kernel takes as an argument and fol
   `PLACEMENT_KEEP` picks and this share of the softmax (with `MASS_NORM=1`, of default vLLM's
   renormalized top-k weights).
 * `PLACEMENT_ANY_RANK=1`: the tail from every rank, picked by the load penalty alone.
+* `PLACEMENT_NEW_RANK_COST=<x>`: with the any-rank tail, a pick on a rank the token is not yet
+  sent to pays `x` more (LBaR and PAR together).
+* `PLACEMENT_DISTINCT_COST=<x>`: DEAR, a tail pick of an expert its tile has not picked yet pays `x` more.
 * `PLACEMENT_TAU`, `PLACEMENT_RANGE`: the sampled tail of Expert-Sample, the control.
 * `PLACEMENT_PREFILL_ONLY=1`: decode tokens keep default routing.
 * `PLACEMENT_COACT`, `PLACEMENT_COACT_LOAD=1`: an expert-to-rank placement from
   `experiments/coact_place.py`, for the tail and optionally for loading the experts.
 * `PLACEMENT_EPLB=1`: makes vLLM 0.31's Gemma-4 report its load to EPLB (`_gemma_eplb`).
+* `PLACEMENT_EPLB_RANKS=1`: under EPLB, the load penalty counts EPLB's own placement (`eplb_map`).
+* `PLACEMENT_EPLB_REPLICAS=1`: under EPLB, each pick goes to its expert's least loaded copy (`_eplb_replicas`).
+* `PLACEMENT_EPLB_DEFAULT_LOAD=1`: under EPLB, the load EPLB rebalances by is default routing's,
+  not the rewritten picks' (`_eplb_default_load`).
 
 Either path passes the selection through unchanged, once with a warning, wherever the rule does
 not apply:
@@ -60,6 +67,10 @@ _LOAD_PENALTY = 0.0
 _MASS = 0.0
 _MASS_NORM = False
 _ANY_RANK = False
+_NEW_RANK_COST = 0.0
+_DISTINCT_COST = 0.0
+_EPLB_RANKS = False
+_DEFAULT_LOAD = False
 _PREFILL_ONLY = False
 _COACT = None
 _COACT_LOAD = False
@@ -151,6 +162,30 @@ def mass_norm() -> bool:
 def any_rank() -> bool:
     """`PLACEMENT_ANY_RANK=1`: the tail drawn from every rank, by the load penalty alone."""
     return _ANY_RANK
+
+
+def new_rank_cost() -> float:
+    """`PLACEMENT_NEW_RANK_COST`: what an any-rank tail pick pays for a rank the token is not yet sent to."""
+    return _NEW_RANK_COST
+
+
+def distinct_cost() -> float:
+    """`PLACEMENT_DISTINCT_COST`: what a tail pick pays for an expert its tile has not picked yet (DEAR)."""
+    return _DISTINCT_COST
+
+
+def eplb_map(router):
+    """`PLACEMENT_EPLB_RANKS=1`: EPLB's live maps, for the penalty to count the rank each row's
+    pick is sent to (see `kernel.eplb_ranks`).
+
+    The tensors themselves, read by the kernel: EPLB rewrites them in place when it rebalances,
+    and nothing is computed here, so this adds no launch. `None` without EPLB, and then the
+    penalty counts the block map as before.
+    """
+    st = router.eplb_state
+    if not _EPLB_RANKS or st is None:
+        return None
+    return st.logical_to_physical_map, st.logical_replica_count, router.global_num_experts
 
 
 def sampled_tail() -> tuple[float, int] | None:
@@ -247,7 +282,7 @@ def _coact_loader(inner):
 
 def register() -> None:
     """vLLM `general_plugins` entry point. Idempotent, and a no-op without `PLACEMENT_KEEP`."""
-    global _KEEP, _LOAD_PENALTY, _MASS, _MASS_NORM, _ANY_RANK, _PREFILL_ONLY, _COACT_LOAD, _SAMPLE
+    global _KEEP, _LOAD_PENALTY, _MASS, _MASS_NORM, _ANY_RANK, _NEW_RANK_COST, _DISTINCT_COST, _EPLB_RANKS, _PREFILL_ONLY, _COACT_LOAD, _SAMPLE
     # A measurement hook, loaded by path so nothing in this package depends on it. The model
     # runs in worker *processes*; a monkeypatch applied in the driver never reaches them, so an
     # in-engine probe has to be installed from here, which is where every worker arrives.
@@ -260,6 +295,10 @@ def register() -> None:
         mod.install()
     if os.environ.get("PLACEMENT_EPLB") == "1":
         _gemma_eplb()
+    if os.environ.get("PLACEMENT_EPLB_REPLICAS") == "1":
+        _eplb_replicas()
+    if os.environ.get("PLACEMENT_EPLB_DEFAULT_LOAD") == "1":
+        _eplb_default_load()
     if os.environ.get("PLACEMENT_KEEP") is None:
         return
 
@@ -277,6 +316,9 @@ def register() -> None:
     _MASS = float(os.environ.get("PLACEMENT_MASS") or 0.0)
     _MASS_NORM = os.environ.get("PLACEMENT_MASS_NORM") == "1"
     _ANY_RANK = os.environ.get("PLACEMENT_ANY_RANK") == "1"
+    _NEW_RANK_COST = float(os.environ.get("PLACEMENT_NEW_RANK_COST") or 0.0)
+    _DISTINCT_COST = float(os.environ.get("PLACEMENT_DISTINCT_COST") or 0.0)
+    _EPLB_RANKS = os.environ.get("PLACEMENT_EPLB_RANKS") == "1"
     _PREFILL_ONLY = os.environ.get("PLACEMENT_PREFILL_ONLY") == "1"
     if int(os.environ.get("PLACEMENT_RANGE") or 0):
         _SAMPLE = (float(os.environ["PLACEMENT_TAU"]), int(os.environ["PLACEMENT_RANGE"]))
@@ -291,8 +333,8 @@ def register() -> None:
     # Only that the patch is in. Whether it *applies* is decided per router in the first
     # forward, and the expert-parallel group does not exist yet at plugin load time.
     _logger().info("placement-router: router patched, keep=%d load_penalty=%g mass=%g "
-                   "mass_norm=%d any_rank=%d prefill_only=%d", _KEEP, _LOAD_PENALTY, _MASS,
-                   _MASS_NORM, _ANY_RANK, _PREFILL_ONLY)
+                   "mass_norm=%d any_rank=%d new_rank_cost=%g distinct_cost=%g prefill_only=%d", _KEEP, _LOAD_PENALTY,
+                   _MASS, _MASS_NORM, _ANY_RANK, _NEW_RANK_COST, _DISTINCT_COST, _PREFILL_ONLY)
 
 
 def _gemma_eplb() -> None:
@@ -341,6 +383,71 @@ def _gemma_eplb() -> None:
     gemma4._eplb_patched = True
 
 
+def _eplb_replicas() -> None:
+    """`PLACEMENT_EPLB_REPLICAS=1`: EPLB sends each pick to its expert's copy on the rank the tile
+    has loaded least (`kernel.replicas`), not to the copy a hash of the row names. Replaces vLLM's
+    map-and-record kernel one for one, for any routing, so EPLB still records the load it moves on."""
+    from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+    from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+    from placement_router.kernel import replicas
+
+    if getattr(BaseRouter, "_replicas_patched", False):
+        return
+
+    def _apply_eplb_mapping(self, topk_ids):
+        st = self.eplb_state
+        if st is None:
+            return topk_ids
+        return replicas(topk_ids, st.logical_to_physical_map, st.logical_replica_count,
+                        self.global_num_experts, ep_size(), st.expert_load_view,
+                        st.should_record_tensor, st.num_unpadded_tokens_tensors[dbo_current_ubatch_id()])
+
+    BaseRouter._apply_eplb_mapping = _apply_eplb_mapping
+    BaseRouter._replicas_patched = True
+    _once("replicas", "placement-router: EPLB copies chosen by load", warn=True)
+
+def eplb_default_load(router) -> bool:
+    """`PLACEMENT_EPLB_DEFAULT_LOAD=1` and this router under EPLB: keep default routing's ids."""
+    return _DEFAULT_LOAD and router.eplb_state is not None
+
+
+def _eplb_default_load() -> None:
+    """`PLACEMENT_EPLB_DEFAULT_LOAD=1`: EPLB records default routing's load, not the rewritten picks'.
+
+    The rewrite moves tail picks off loaded ranks, so the load it leaves is already level and keeps
+    following where EPLB puts the experts; EPLB rebalancing by it chases its own shadow. Here the
+    routing unit leaves the default top-k on the router (`_default_ids`), that is what EPLB counts,
+    and the rewritten picks are mapped with recording off. One extra top-k and map per layer.
+    """
+    import torch
+    from vllm.model_executor.layers.fused_moe.router.base_router import (
+        BaseRouter, eplb_map_to_physical_and_record)
+    from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+    global _DEFAULT_LOAD
+    if _DEFAULT_LOAD:
+        return
+    inner, off = BaseRouter._apply_eplb_mapping, {}
+
+    def _apply_eplb_mapping(self, topk_ids):
+        st, d = self.eplb_state, getattr(self, "_default_ids", None)
+        if st is None or d is None:
+            return inner(self, topk_ids)
+        self._default_ids = None
+        unpad = st.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
+        maps = (st.logical_to_physical_map, st.logical_replica_count)
+        eplb_map_to_physical_and_record(d, st.expert_load_view, *maps, st.should_record_tensor, unpad)
+        if topk_ids.device not in off:
+            off[topk_ids.device] = torch.zeros_like(st.should_record_tensor)
+        return eplb_map_to_physical_and_record(topk_ids, st.expert_load_view, *maps,
+                                               off[topk_ids.device], unpad)
+
+    BaseRouter._apply_eplb_mapping = _apply_eplb_mapping
+    _DEFAULT_LOAD = True
+    _once("default-load", "placement-router: EPLB rebalances by default routing's load", warn=True)
+
+
 def _gemma_compute_routing(inner):
     """Gemma's path: the kernel replaces its routing function, per-expert scale folded in.
 
@@ -364,7 +471,9 @@ def _gemma_compute_routing(inner):
         scale = self.custom_routing_function.__self__.per_expert_scale
         return select(router_logits, self.top_k, keep, ep_size(), scale=scale,
                       indices_dtype=indices_type, load_penalty=_LOAD_PENALTY,
-                      mass=_MASS, mass_norm=_MASS_NORM, any_rank=_ANY_RANK)
+                      mass=_MASS, mass_norm=_MASS_NORM, any_rank=_ANY_RANK,
+                      eplb=eplb_map(self), new_rank_cost=_NEW_RANK_COST,
+                      distinct_cost=_DISTINCT_COST)
 
     return _compute_routing
 
@@ -394,9 +503,11 @@ def _unsupported(router, router_logits, keep: int) -> str | None:
         # Without it the weights are the full softmax read at the selection, and the kernel's
         # softmax is scoped to the selection alone.
         return "routing without renormalization"
-    # `-with-eplb` (`PLACEMENT_EPLB`): any-rank only, which needs no expert-to-rank map for the tail.
-    # Its load penalty still counts picks on the logical expert blocks, not on EPLB's replicas.
-    with_eplb = router.eplb_state is not None and _ANY_RANK and os.environ.get("PLACEMENT_EPLB") == "1"
+    # `-with-eplb` (`PLACEMENT_EPLB`): the any-rank tail needs no expert-to-rank map; the
+    # placement-aware one needs EPLB's own (`PLACEMENT_EPLB_RANKS=1`), which the kernel then reads
+    # for the hot ranks too. Without it the penalty counts picks on the logical expert blocks.
+    with_eplb = (router.eplb_state is not None and (_ANY_RANK or _EPLB_RANKS)
+                 and os.environ.get("PLACEMENT_EPLB") == "1")
     if router.eplb_state is not None and not with_eplb:
         return "EPLB replication breaks the expert-to-rank map"
     # Under EPLB `global_num_experts` counts the redundant copies; the logits hold the logical experts.

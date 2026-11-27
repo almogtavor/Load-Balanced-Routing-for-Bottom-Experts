@@ -29,9 +29,11 @@ import json
 import os
 import pathlib
 import statistics as st
+import time
 
 CHUNK = 64                                     # event pairs reduced per flush
 WARMUP = int(os.environ.get("MOE_WARMUP", 96))  # forwards discarded before measuring
+FANOUT = os.environ.get("MOE_FANOUT") == "1"     # also count the ranks each row is sent to
 
 _pend: list = []                  # (start, end, phase, bucket) awaiting reduction
 _ms: dict = {}                    # (phase, bucket) -> every timing, so the statistic is a median
@@ -40,16 +42,24 @@ _nmoe = 0                         # measured forwards since the last flush
 _cur = 0                          # bucket of the forward in flight, for the inner spans
 _live = False                     # inside a measured forward: the inner spans key off this
 _out: pathlib.Path | None = None
+_next = 0.0                      # earliest time of the next write
 
-PHASES = ("moe", "disp", "comb")   # whole layer, DeepEP dispatch, DeepEP combine
+PHASES = ("moe", "disp", "comb", "fan")   # whole layer, DeepEP dispatch, DeepEP combine,
+                                          # mean ranks a row is sent to (`MOE_FANOUT=1`)
 
 
 def _flush() -> None:
-    global _pend
+    global _pend, _next
     for start, end, ph, b in _pend:
         end.synchronize()
-        _ms.setdefault((ph, b), []).append(start.elapsed_time(end))
+        # A "fan" entry carries the fan-out tensor in place of the start event.
+        _ms.setdefault((ph, b), []).append(start.item() if ph == "fan" else start.elapsed_time(end))
     _pend = []
+    # The medians cost time in proportion to every timing so far, and a decode run records
+    # 25k forwards a repeat: write only as often as keeps that under 1% of the engine's time.
+    t = time.perf_counter()
+    if t < _next:
+        return
     _out.parent.mkdir(exist_ok=True)
     _out.write_text(json.dumps({
         "setting": os.environ.get("SETTING", "base"),
@@ -66,6 +76,7 @@ def _flush() -> None:
            {str(b): [st.median(v), len(v)] for (p, b), v in sorted(_ms.items()) if p == ph}
            for ph in PHASES},
     }, indent=1))
+    _next = time.perf_counter() + 100 * (time.perf_counter() - t)
 
 
 def install() -> None:
@@ -159,6 +170,8 @@ def _split(torch) -> None:
                 return fn(*a, **kw)
             start, end = torch.cuda.Event(True), torch.cuda.Event(True)
             b = _cur
+            if FANOUT and phase == "disp":
+                _pend.append((_fanout(torch, a[3], a[4]), end, "fan", b))
             start.record()
             out = fn(*a, **kw)
             if not callable(out):          # the synchronous path: it already waited
@@ -173,6 +186,18 @@ def _split(torch) -> None:
                 return v
             return receiver
         return wrapped
+
+    _said: list = []
+
+    def _fanout(torch, ids, n_experts):
+        """Mean ranks per row, off the physical ids DeepEP is handed: what is actually sent."""
+        from placement_router.plugin import ep_size
+        g = ep_size()
+        r = (ids.long() // (n_experts // g)).clamp(0, g - 1)
+        hit = torch.zeros(ids.shape[0], g, device=ids.device).scatter_add_(1, r, (ids >= 0).float())
+        if not _said:
+            _said.append(print(f"[moet] fan-out of {n_experts} physical experts on {g} ranks", flush=True))
+        return (hit > 0).sum(1).float().mean()
 
     for name in ("prepare_async", "_finalize"):
         if name not in P.__dict__:

@@ -37,7 +37,9 @@ from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
 from placement_router.kernel import sample_tail, select                                  # placement
 from placement_router.plugin import (any_rank, coact_loaded, coact_perm, decode_rows,     # placement
+                                     distinct_cost,                                       # placement
                                      ep_size, keep_for, load_penalty, mass, mass_norm,    # placement
+                                     eplb_default_load, eplb_map, new_rank_cost,          # placement
                                      sampled_tail)                                        # placement
 
 
@@ -203,7 +205,12 @@ class FusedTopKRouter(BaseRouter):
                             self.top_k, keep, ep_size(),
                             _get_padding_mask(router_logits.shape[0]),
                             indices_dtype=indices_type, load_penalty=load_penalty(),
-                            mass=mass(), mass_norm=mass_norm(), any_rank=any_rank())  # placement
+                            mass=mass(), mass_norm=mass_norm(), any_rank=any_rank(),  # placement
+                            eplb=eplb_map(self), new_rank_cost=new_rank_cost(),      # placement
+                            distinct_cost=distinct_cost())                           # placement
+            if eplb_default_load(self):                                         # placement
+                # placement: EPLB counts default routing's picks (`_eplb_default_load`).
+                self._default_ids = router_logits.topk(self.top_k, -1).indices.to(ids.dtype)
             if perm is not None:
                 j = ids.long()                                     # -1 (or unsigned) on padding
                 ok = (j >= 0) & (j < len(perm))
