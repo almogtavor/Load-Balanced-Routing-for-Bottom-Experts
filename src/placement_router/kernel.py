@@ -313,6 +313,9 @@ if triton is not None:
         row_ok = rows < T
         z = tl.load(logits_ptr + rows[:, None] * stride_lm + offs[None, :],
                     mask=row_ok[:, None] & live[None, :], other=-float("inf")).to(tl.float32)
+        # A NaN or -inf logit (a cudagraph padding row can carry either) would let an argmax pass
+        # repeat a lane, leaving ids unwritten; floored, every pass takes a new lane.
+        z = tl.where(z > -1e30, z, -1e30)
         # Masked-off lanes must never contribute a rank bit, so their shift is forced to 0.
         rank = tl.where(live, offs * N_RANKS // E, 0)
         pad = rows < 0
