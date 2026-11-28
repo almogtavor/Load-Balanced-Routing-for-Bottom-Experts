@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import json
+import shlex
 import os
 import pathlib
 import signal
@@ -107,7 +108,8 @@ def cmdline() -> list[str]:
             "window_size": EPLB_WINDOW, "step_interval": EPLB_STEPS, "log_balancedness": EPLB_LOG,
             "num_redundant_experts": int(os.environ.get("EPLB_REDUNDANT", 16))})]
         os.environ["PLACEMENT_EPLB"] = "1"  # the plugin wires Gemma-4's MoE layers into EPLB
-    return cmd
+    # SERVE_ARGS: extra server flags for every setting of the job, e.g. text-only Gemma-4.
+    return cmd + shlex.split(os.environ.get("SERVE_ARGS", ""))
 
 
 def serve() -> subprocess.Popen:
