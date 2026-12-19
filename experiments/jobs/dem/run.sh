@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Keep one dear job (2 GPUs) running from queue.txt; save each finished job's log and delete the job.
 # A job that ends without @@ITEM lines is retried once at the end of the queue.
-cd ${0:a:h}
+cd ${1:-${0:a:h}}  # the work dir with specs/, logs/ and queue.txt
 touch done.txt retried.txt
 while true; do
   oc get jobs -n llm-d-pic -l batch=dear -o jsonpath='{range .items[*]}{.metadata.name} {.status.succeeded} {.status.failed}{"\n"}{end}' </dev/null > st.txt 2>/dev/null || { sleep 60; continue; }

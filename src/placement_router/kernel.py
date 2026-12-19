@@ -111,7 +111,8 @@ def rewrite_torch(logits: torch.Tensor, topk_ids: torch.Tensor, keep: int,
     much more, so PAR is the limit of a large cost and LBaR the cost 0.
 
     `distinct_cost` is DEAR: a tail pick of an expert no real row of the tile has picked yet pays
-    this much more, so the tile reads fewer distinct experts' weights. Not combined with `mass`.
+    this much more, so the tile reads fewer distinct experts' weights. With `mass` it is charged on
+    the tail picks only, as the load penalty is.
     """
     t, e = logits.shape
     k = topk_ids.shape[1]
@@ -139,7 +140,7 @@ def rewrite_torch(logits: torch.Tensor, topk_ids: torch.Tensor, keep: int,
 
     if mass:
         return _mass_torch(logits, k, keep, lane, n_ranks, rows, tile, charge, place,
-                           mass, mass_norm, any_rank).to(topk_ids.dtype)
+                           mass, mass_norm, any_rank, distinct_cost, real, n.numel()).to(topk_ids.dtype)
     order = logits.gather(1, ids).argsort(dim=-1, descending=True)
     head = ids.gather(1, order[:, :keep])                              # [T, keep]
     if k <= keep:
@@ -177,7 +178,7 @@ def rewrite_torch(logits: torch.Tensor, topk_ids: torch.Tensor, keep: int,
 
 
 def _mass_torch(logits, k, keep, lane, n_ranks, rows, tile, charge, place, mass, norm,
-                any_rank=False):
+                any_rank=False, distinct_cost=0.0, real=None, n_tiles=1):
     """The per-token head, over the tile: one loop of `k` passes, the kernel's own.
 
     In each pass a row whose head is not complete takes its best free expert, and one whose
@@ -198,6 +199,10 @@ def _mass_torch(logits, k, keep, lane, n_ranks, rows, tile, charge, place, mass,
         head = (cum < mass) | (i < keep)
         free = z.masked_fill(taken, -float("inf"))
         s = (free - charge()).masked_fill(~hot.gather(1, lane), -float("inf"))
+        if distinct_cost:
+            used = torch.zeros(n_tiles, z.shape[1], device=z.device).index_add_(
+                0, tile, taken.float() * real[:, None]) > 0
+            s = torch.where(used[tile], s, s - distinct_cost)
         pick = torch.where(head, free.argmax(-1), s.argmax(-1))
         picks.append(pick)
         cum += p[rows, pick]
@@ -362,6 +367,9 @@ if triton is not None:
                 s = z
                 if LOAD_PENALTY != 0.0:
                     s = z - _charge(cnt, inv, rank, prk, ranks, HAS_EPLB)
+                if DISTINCT_COST != 0.0:
+                    used = tl.max((taken & real[:, None]).to(tl.int32), axis=0)
+                    s = tl.where(used[None, :] != 0, s, s - DISTINCT_COST)
                 s = tl.where(in_head[:, None], z, s)
                 ok = live[None, :] & ~taken & (on_hot | in_head[:, None])
                 e = tl.argmax(tl.where(ok, s, -float("inf")), axis=1)

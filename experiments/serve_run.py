@@ -82,6 +82,8 @@ PORT = int(os.environ.get("PORT", 8077))
 # forever on a server that died is worse than one that fails.
 BOOT_S = int(os.environ.get("BOOT_S", 2400))
 URL = f"http://127.0.0.1:{PORT}"
+PROFILE = os.environ.get("PROFILE") == "1"
+PROF_STEPS = int(os.environ.get("PROF_STEPS") or 20)
 OUT = pathlib.Path("runs")
 assert N_GPUS % DP == 0, f"GPUS={N_GPUS} not divisible by DP={DP}"
 
@@ -108,6 +110,11 @@ def cmdline() -> list[str]:
             "window_size": EPLB_WINDOW, "step_interval": EPLB_STEPS, "log_balancedness": EPLB_LOG,
             "num_redundant_experts": int(os.environ.get("EPLB_REDUNDANT", 16))})]
         os.environ["PLACEMENT_EPLB"] = "1"  # the plugin wires Gemma-4's MoE layers into EPLB
+    # PROFILE=1: a torch trace of PROF_STEPS engine steps of one extra batch, read by graphcov.py.
+    if PROFILE:
+        cmd += ["--profiler-config", json.dumps({
+            "profiler": "torch", "torch_profiler_dir": f"/tmp/prof/{SETTING}_r{REP}", "ignore_frontend": True,
+            "torch_profiler_use_gzip": False, "delay_iterations": 100, "max_iterations": PROF_STEPS})]
     # SERVE_ARGS: extra server flags for every setting of the job, e.g. text-only Gemma-4.
     return cmd + shlex.split(os.environ.get("SERVE_ARGS", ""))
 
@@ -273,6 +280,10 @@ def main() -> None:
         if WARMUP:
             throughput(warmup)
         tp = throughput(timed)
+        if PROFILE:  # after the timed repeats, so the profiler's overhead never enters them
+            urllib.request.urlopen(urllib.request.Request(URL + "/start_profile", b"", method="POST"), timeout=600)
+            throughput(timed[:1])
+            urllib.request.urlopen(urllib.request.Request(URL + "/stop_profile", b"", method="POST"), timeout=1800)
     finally:
         kill(p)
     # Early repeats pay for CUDA graph capture and the first all-to-all handshake, which is a
