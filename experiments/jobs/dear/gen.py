@@ -4,6 +4,8 @@
   dear-profile-qwen35-g4        base, DEAR, base2 with PROFILE=1: CUDA graph coverage of each (graphcov.py)
   dear-mass-head-qwen35-g4-r*   DEAR with a head picked by probability mass, 3 seeds
   dear-gsm8k-qwen35-g4-r*       GSM8K with full DEAR routing (prefill and decode) against default vLLM, 3 runs
+PATCH.b64, from the repo root: tar czf - --exclude __pycache__ --exclude experiments/jobs experiments pyproject.toml src | base64
+(one env value must stay under Linux's 128 KB per-argument limit, or the container fails to start).
 Specs carry the code patch and a secret reference, so they stay out of git. Run them with ../dem/run.sh <workdir>.
 """
 import json, os, sys
