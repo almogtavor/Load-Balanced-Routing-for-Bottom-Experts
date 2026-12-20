@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Keep one dear job (2 GPUs) running from queue.txt; save each finished job's log and delete the job.
+# Keep MAXJOBS (default 1) dear jobs running from queue.txt; save each finished job's log and delete the job.
 # A job that ends without @@ITEM lines is retried once at the end of the queue.
 cd ${1:-${0:a:h}}  # the work dir with specs/, logs/ and queue.txt
 touch done.txt retried.txt
@@ -18,7 +18,7 @@ while true; do
     fi
   done < st.txt
   active=$(grep -c . st.txt); active=$((active - $(awk '$2==1||$3==1' st.txt | wc -l)))
-  while [ $active -lt 1 ] && [ -s queue.txt ]; do
+  while [ $active -lt ${MAXJOBS:-1} ] && [ -s queue.txt ]; do
     j=$(head -1 queue.txt); sed -i '' 1d queue.txt
     oc create -f specs/$j.json </dev/null >/dev/null && { echo "$(date +%H:%M) launched $j"; active=$((active + 1)); }
   done
