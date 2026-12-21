@@ -63,6 +63,17 @@ def main() -> None:
     env = {k: v for k, v in os.environ.items() if k != "HF_TOKEN" or v not in ("", "None")}
     env |= {"AIPERF_DATASET_CONFIGURATION_TIMEOUT": "1800", "AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT": "1800",
             "AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID": "1"}
+    # Two pods got a cut traces.jsonl ("Trailing data") and every setting after reused it: parse it, fetch it again if cut.
+    subprocess.run(["/tmp/aip14/bin/python", "-c", """import json
+from huggingface_hub import hf_hub_download
+for force in (False, True, True):
+    f = hf_hub_download("semianalysisai/cc-traces-weka-062126-256k", "traces.jsonl", repo_type="dataset",
+                        force_download=force)
+    try:
+        n = sum(1 for line in open(f) if line.strip() and json.loads(line))
+        print("@@AGENTX traces", n, flush=True); break
+    except ValueError as e:
+        print("@@AGENTX traces cut, fetching again:", e, flush=True)"""], env=env)
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [MW, os.environ.get("PYTHONPATH")]))  # for the server
     p = S.serve()
     try:
