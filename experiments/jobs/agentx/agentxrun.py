@@ -82,8 +82,11 @@ def main() -> None:
     if rc or not summary.exists():
         print(f"@@FAIL agentx {run} rc={rc}", flush=True)
         return
-    os.makedirs(f"{KEEP}/{run}", exist_ok=True)
-    shutil.copy(summary, f"{KEEP}/{run}/profile_export_aiperf.json")
+    try:  # a spare copy only; the @@ITEM lines below carry the result, so a full PVC must not end the sweep
+        os.makedirs(f"{KEEP}/{run}", exist_ok=True)
+        shutil.copy(summary, f"{KEEP}/{run}/profile_export_aiperf.json")
+    except OSError as e:
+        print(f"@@WARN agentx {run} copy to {KEEP} failed: {e}", flush=True)
     j = json.load(open(summary))
     print("@@AGENTX", run, "concurrency", CONCURRENCY, "duration", DURATION, "max_len", os.environ["MAX_LEN"],
           {k: v for k, v in j.items() if isinstance(v, (str, int, float, bool))}, flush=True)
