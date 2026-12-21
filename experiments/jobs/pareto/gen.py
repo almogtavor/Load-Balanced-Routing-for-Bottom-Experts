@@ -26,19 +26,25 @@ cat > experiments/agentxrun.py <<'PYEOF'
 ''' + AGENTX + r'''PYEOF
 bash experiments/run.sh || true
 '''
-EVAL = r'''python3 - <<'PY'
-import glob, json
+# one sum per run, task, filter and metric (the per-item dump reached 13 MB and the node rotated the log mid-dump);
+# GSM8K answers over 60k characters are listed so the scorer can count them wrong
+EVAL = r"""cd /tmp/w && python3 - <<'PY'
+import glob, json, collections
+s = collections.defaultdict(lambda: [0, 0.0])
 for f in glob.glob("runs/eval_*/*/samples_*.jsonl"):
     run, task = f.split("/")[1], f.split("samples_")[1].rsplit("_2026", 1)[0]
     for line in open(f):
         x = json.loads(line)
         for m in ("acc", "acc_norm", "exact_match"):
             if isinstance(x.get(m), (int, float)):
-                if m == "exact_match":
-                    print("@@LEN", run, task, x["doc_id"], len(str(x.get("resps", ""))))
-                print("@@ITEM", run, task, x["doc_id"], x.get("filter") or "none", m, float(x[m]))
+                k = (run, task, x.get("filter") or "none", m)
+                s[k][0] += 1; s[k][1] += float(x[m])
+                if m == "exact_match" and len(str(x.get("resps", ""))) > 60000:
+                    print("@@LONG", *k, x["doc_id"], float(x[m]))
+for k, (n, t) in sorted(s.items()):
+    print("@@ITEMSUM", *k, n, t)  # starts with @@ITEM, which the queue runner checks for
 PY
-'''
+"""
 BASE = dict(USER="vllm", LOGNAME="vllm", HOME="/tmp", HF_HOME="/tmp/hf", XDG_CACHE_HOME="/tmp/.cache",
             TRITON_CACHE_DIR="/tmp/triton", VLLM_CACHE_ROOT="/tmp/vllm", REPS="1", A2A="deepep_high_throughput",
             DP="4", GPUS="4", MODEL="/models/q35_bf16", GPU_UTIL="0.75", EPLB_STEPS="40", PATCH=PATCH)
