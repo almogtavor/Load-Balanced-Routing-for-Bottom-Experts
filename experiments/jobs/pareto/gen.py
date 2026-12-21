@@ -73,6 +73,9 @@ ACC = dict(SCRIPT="experiments/evalrun.py", BATCH_TOK="8192", MAX_LEN="36864")
 SUITE = "gsm8k,hellaswag,mmlu,gpqa_diamond_letters,arc_challenge"
 jobs = [job(f"pareto-acc-qwen35-{r}-r0", EVAL, REP0="0", EVAL_TASKS=SUITE, TAG="pareto-acc-qwen35",
             SETTINGS=",".join((["base"] if r == "lbar" else []) + SET[r]), **ACC) for r in RULES]
+# the node rotated the PAR job's pod log, so all of keep4 but the end of MMLU was lost: rerun it alone
+jobs += [job("pareto-acc-qwen35-par-keep4-r0", EVAL, REP0="0", EVAL_TASKS=SUITE, TAG="pareto-acc-qwen35",
+             SETTINGS=SET["par"][0], **ACC)]
 jobs += [job(f"pareto-gsm8k-qwen35-r{k}", EVAL, REP0=str(k), EVAL_TASKS="gsm8k", SETTINGS=",".join(["base"] + ALL), **ACC)
          for k in (1, 2)]
 jobs += [job(f"pareto-agentx-qwen35-r{k}", "", REP0=str(k), SCRIPT="experiments/agentxrun.py", BATCH_TOK="16384",
