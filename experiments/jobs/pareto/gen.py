@@ -1,0 +1,84 @@
+"""Accuracy against the head's probability mass, and AgentX speed, for LBAR and PAR on prompt tokens only (Qwen3.5, EP=4).
+
+`python gen.py <workdir>` reads <workdir>/PATCH.b64 and writes <workdir>/specs/*.json and <workdir>/queue.txt:
+  pareto-acc-qwen35-{lbar,par}-r0   GSM8K, HellaSwag, MMLU, GPQA-Diamond and ARC-Challenge for every setting
+  pareto-gsm8k-qwen35-r{1,2}        GSM8K again, since one GSM8K run swings by about a point
+  pareto-agentx-qwen35-r*           AIPerf AgentX, 1800 s per setting (900 s was too noisy to rank settings), 3 seeds
+PATCH.b64 as in ../dear/gen.py. Run with ../dem/run.sh <workdir> (label batch=dear).
+"""
+import json, os, sys
+
+W = sys.argv[1]
+os.makedirs(f"{W}/specs", exist_ok=True)
+os.makedirs(f"{W}/logs", exist_ok=True)
+PATCH = open(f"{W}/PATCH.b64").read().strip()
+AGENTX = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../agentx/agentxrun.py")).read()
+assert "PYEOF" not in AGENTX
+HEADS = ["keep4", "keep1-mass0.6", "keep1-mass0.4", "keep1-mass0.2"]
+RULES = {"lbar": "-penalty8-any-rank-prefill-only", "par": "-penalty8-prefill-only"}
+SET = {r: [h + t for h in HEADS] for r, t in RULES.items()}
+ALL = SET["lbar"] + SET["par"]
+HEAD = r'''set -xuo pipefail
+cd /results/placement-router-tilemass
+mkdir -p /tmp/w/runs && cp -r $(ls -A | grep -vx runs) /tmp/w/ && cd /tmp/w
+echo "$PATCH" | base64 -d | tar xzf - && grep -q PROF_STEPS experiments/serve_run.py && grep -q "Hybrid models (Qwen3.5)" src/placement_router/plugin.py || { echo @@NOPATCH; exit 1; }
+cat > experiments/agentxrun.py <<'PYEOF'
+''' + AGENTX + r'''PYEOF
+bash experiments/run.sh || true
+'''
+EVAL = r'''python3 - <<'PY'
+import glob, json
+for f in glob.glob("runs/eval_*/*/samples_*.jsonl"):
+    run, task = f.split("/")[1], f.split("samples_")[1].rsplit("_2026", 1)[0]
+    for line in open(f):
+        x = json.loads(line)
+        for m in ("acc", "acc_norm", "exact_match"):
+            if isinstance(x.get(m), (int, float)):
+                if m == "exact_match":
+                    print("@@LEN", run, task, x["doc_id"], len(str(x.get("resps", ""))))
+                print("@@ITEM", run, task, x["doc_id"], x.get("filter") or "none", m, float(x[m]))
+PY
+'''
+BASE = dict(USER="vllm", LOGNAME="vllm", HOME="/tmp", HF_HOME="/tmp/hf", XDG_CACHE_HOME="/tmp/.cache",
+            TRITON_CACHE_DIR="/tmp/triton", VLLM_CACHE_ROOT="/tmp/vllm", REPS="1", A2A="deepep_high_throughput",
+            DP="4", GPUS="4", MODEL="/models/q35_bf16", GPU_UTIL="0.75", EPLB_STEPS="40", PATCH=PATCH)
+
+
+def job(name, tail, **env):
+    env = BASE | {"TAG": name.rsplit("-r", 1)[0]} | env
+    return {"apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": name, "namespace": "llm-d-pic",
+                         "labels": {"app": "placement-router", "owner": "almogtavor", "batch": "dear"}},
+            "spec": {"backoffLimit": 0, "template": {
+                "metadata": {"labels": {"app": "placement-router", "owner": "almogtavor", "job": name}},
+                "spec": {"restartPolicy": "Never",
+                         "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                             {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "NotIn",
+                                                    "values": ["pokprod-b93r43s1", "pokprod-b93r38s0"]}]}]}}},
+                         "containers": [{"name": "run", "image": "vllm/vllm-openai:v0.31.0",
+                                         "command": ["/bin/bash", "-lc"], "args": [HEAD + tail],
+                                         "env": [{"name": k, "value": v} for k, v in env.items()]
+                                         + [{"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}}}],
+                                         "resources": {"limits": {"cpu": "32", "memory": "700Gi", "nvidia.com/gpu": "4"},
+                                                       "requests": {"cpu": "8", "memory": "700Gi", "nvidia.com/gpu": "4"}},
+                                         "volumeMounts": [{"mountPath": "/models/q35_bf16", "name": "q35", "readOnly": True},
+                                                          {"mountPath": "/results", "name": "results"},
+                                                          {"mountPath": "/dev/shm", "name": "dshm"}]}],
+                         "volumes": [{"name": "q35", "persistentVolumeClaim": {"claimName": "model-qwen-qwen35-35b-a3b-bf16-rwx"}},
+                                     {"name": "results", "persistentVolumeClaim": {"claimName": "kvcache-bench-results-almogtavor"}},
+                                     {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "64Gi"}}]}}}}
+
+
+ACC = dict(SCRIPT="experiments/evalrun.py", BATCH_TOK="8192", MAX_LEN="36864")
+SUITE = "gsm8k,hellaswag,mmlu,gpqa_diamond_letters,arc_challenge"
+jobs = [job(f"pareto-acc-qwen35-{r}-r0", EVAL, REP0="0", EVAL_TASKS=SUITE, TAG="pareto-acc-qwen35",
+            SETTINGS=",".join((["base"] if r == "lbar" else []) + SET[r]), **ACC) for r in RULES]
+jobs += [job(f"pareto-gsm8k-qwen35-r{k}", EVAL, REP0=str(k), EVAL_TASKS="gsm8k", SETTINGS=",".join(["base"] + ALL), **ACC)
+         for k in (1, 2)]
+jobs += [job(f"pareto-agentx-qwen35-r{k}", "", REP0=str(k), SCRIPT="experiments/agentxrun.py", BATCH_TOK="16384",
+             MAX_LEN="", AGENTX_CONCURRENCY="16", AGENTX_DURATION="1800", SETTINGS=",".join(["base"] + ALL + ["base2"]))
+         for k in (0, 1, 2)]
+for j in jobs:
+    json.dump(j, open(f"{W}/specs/{j['metadata']['name']}.json", "w"))
+open(f"{W}/queue.txt", "w").write("\n".join(j["metadata"]["name"] for j in jobs) + "\n")
+print("\n".join(j["metadata"]["name"] for j in jobs))
