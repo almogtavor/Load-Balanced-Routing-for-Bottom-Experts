@@ -45,6 +45,14 @@ for k, (n, t) in sorted(s.items()):
     print("@@ITEMSUM", *k, n, t)  # starts with @@ITEM, which the queue runner checks for
 PY
 """
+SERVE = r"""cd /tmp/w && python3 - <<'PY'
+import glob, json
+for f in sorted(glob.glob("runs/serve_*.json")):
+    x = json.load(open(f))
+    print("@@ITEM serve", f.split("serve_")[1][:-5], x["out_tok_per_s"], x["tot_tok_per_s"],
+          " ".join(f"{r['tot_tok_per_s']:.1f}" for r in x["throughput"]))
+PY
+"""
 BASE = dict(USER="vllm", LOGNAME="vllm", HOME="/tmp", HF_HOME="/tmp/hf", XDG_CACHE_HOME="/tmp/.cache",
             TRITON_CACHE_DIR="/tmp/triton", VLLM_CACHE_ROOT="/tmp/vllm", REPS="1", A2A="deepep_high_throughput",
             DP="4", GPUS="4", MODEL="/models/q35_bf16", GPU_UTIL="0.75", EPLB_STEPS="40", PATCH=PATCH)
@@ -87,6 +95,11 @@ jobs += [job(f"pareto-gsm8k-qwen35-r{k}", EVAL, REP0=str(k), EVAL_TASKS="gsm8k",
 jobs += [job(f"pareto-agentx-qwen35-r{k}", "", REP0=str(k), SCRIPT="experiments/agentxrun.py", BATCH_TOK="16384",
              MAX_LEN="", AGENTX_CONCURRENCY="16", AGENTX_DURATION="1800", SETTINGS=",".join(["base"] + ALL + ["base2"]))
          for k in (0, 1, 2)]
+# AgentX is mostly prefix-cache hits, so a prompt-token rule has little to move there: the paper's prefill shape
+# on real text, prefix cache off (serve_run's default)
+jobs += [job(f"pareto-prefill-qwen35-r{k}", SERVE, REP0=str(k), PROMPTS="text", N_REQ="64", PROMPT_LEN="4096",
+             GEN_LEN="1", BATCH_TOK="16384", REPEATS="6", WARMUP="12", EVAL_TASKS="", SCRIPT="", MAX_LEN="",
+             SETTINGS=",".join(["base"] + ALL + ["base2"])) for k in (0, 1, 2)]
 for j in jobs:
     json.dump(j, open(f"{W}/specs/{j['metadata']['name']}.json", "w"))
 open(f"{W}/queue.txt", "w").write("\n".join(j["metadata"]["name"] for j in jobs) + "\n")
