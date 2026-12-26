@@ -26,6 +26,7 @@ a learned per-expert output scale, which the kernel takes as an argument and fol
 * `PLACEMENT_ANY_RANK=1`: the tail from every rank, picked by the load penalty alone.
 * `PLACEMENT_NEW_RANK_COST=<x>`: with the any-rank tail, a pick on a rank the token is not yet
   sent to pays `x` more (LBaR and PAR together).
+* `PLACEMENT_EXTRA_RANKS=<n>`: with the mass rule, the tail may open `n` ranks the head is not sent to.
 * `PLACEMENT_DISTINCT_COST=<x>`: DEAR, a tail pick of an expert its tile has not picked yet pays `x` more.
 * `PLACEMENT_TAU`, `PLACEMENT_RANGE`: the sampled tail of Expert-Sample, the control.
 * `PLACEMENT_PREFILL_ONLY=1`: decode tokens keep default routing.
@@ -68,6 +69,7 @@ _MASS = 0.0
 _MASS_NORM = False
 _ANY_RANK = False
 _NEW_RANK_COST = 0.0
+_EXTRA_RANKS = 0
 _DISTINCT_COST = 0.0
 _EPLB_RANKS = False
 _DEFAULT_LOAD = False
@@ -167,6 +169,11 @@ def any_rank() -> bool:
 def new_rank_cost() -> float:
     """`PLACEMENT_NEW_RANK_COST`: what an any-rank tail pick pays for a rank the token is not yet sent to."""
     return _NEW_RANK_COST
+
+
+def extra_ranks() -> int:
+    """`PLACEMENT_EXTRA_RANKS`: ranks a mass-rule tail may open beyond the head's."""
+    return _EXTRA_RANKS
 
 
 def distinct_cost() -> float:
@@ -282,7 +289,7 @@ def _coact_loader(inner):
 
 def register() -> None:
     """vLLM `general_plugins` entry point. Idempotent, and a no-op without `PLACEMENT_KEEP`."""
-    global _KEEP, _LOAD_PENALTY, _MASS, _MASS_NORM, _ANY_RANK, _NEW_RANK_COST, _DISTINCT_COST, _EPLB_RANKS, _PREFILL_ONLY, _COACT_LOAD, _SAMPLE
+    global _KEEP, _LOAD_PENALTY, _MASS, _MASS_NORM, _ANY_RANK, _NEW_RANK_COST, _EXTRA_RANKS, _DISTINCT_COST, _EPLB_RANKS, _PREFILL_ONLY, _COACT_LOAD, _SAMPLE
     # A measurement hook, loaded by path so nothing in this package depends on it. The model
     # runs in worker *processes*; a monkeypatch applied in the driver never reaches them, so an
     # in-engine probe has to be installed from here, which is where every worker arrives.
@@ -317,6 +324,7 @@ def register() -> None:
     _MASS_NORM = os.environ.get("PLACEMENT_MASS_NORM") == "1"
     _ANY_RANK = os.environ.get("PLACEMENT_ANY_RANK") == "1"
     _NEW_RANK_COST = float(os.environ.get("PLACEMENT_NEW_RANK_COST") or 0.0)
+    _EXTRA_RANKS = int(os.environ.get("PLACEMENT_EXTRA_RANKS") or 0)
     _DISTINCT_COST = float(os.environ.get("PLACEMENT_DISTINCT_COST") or 0.0)
     _EPLB_RANKS = os.environ.get("PLACEMENT_EPLB_RANKS") == "1"
     _PREFILL_ONLY = os.environ.get("PLACEMENT_PREFILL_ONLY") == "1"
@@ -333,8 +341,9 @@ def register() -> None:
     # Only that the patch is in. Whether it *applies* is decided per router in the first
     # forward, and the expert-parallel group does not exist yet at plugin load time.
     _logger().info("placement-router: router patched, keep=%d load_penalty=%g mass=%g "
-                   "mass_norm=%d any_rank=%d new_rank_cost=%g distinct_cost=%g prefill_only=%d", _KEEP, _LOAD_PENALTY,
-                   _MASS, _MASS_NORM, _ANY_RANK, _NEW_RANK_COST, _DISTINCT_COST, _PREFILL_ONLY)
+                   "mass_norm=%d any_rank=%d new_rank_cost=%g extra_ranks=%d distinct_cost=%g prefill_only=%d",
+                   _KEEP, _LOAD_PENALTY, _MASS, _MASS_NORM, _ANY_RANK, _NEW_RANK_COST, _EXTRA_RANKS,
+                   _DISTINCT_COST, _PREFILL_ONLY)
 
 
 def _gemma_eplb() -> None:
@@ -473,7 +482,7 @@ def _gemma_compute_routing(inner):
                       indices_dtype=indices_type, load_penalty=_LOAD_PENALTY,
                       mass=_MASS, mass_norm=_MASS_NORM, any_rank=_ANY_RANK,
                       eplb=eplb_map(self), new_rank_cost=_NEW_RANK_COST,
-                      distinct_cost=_DISTINCT_COST)
+                      distinct_cost=_DISTINCT_COST, extra_ranks=_EXTRA_RANKS)
 
     return _compute_routing
 

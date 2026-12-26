@@ -4,6 +4,8 @@
   pareto-acc-qwen35-{lbar,par}-r0   GSM8K, HellaSwag, MMLU, GPQA-Diamond and ARC-Challenge for every setting
   pareto-gsm8k-qwen35-r{1,2}        GSM8K again, since one GSM8K run swings by about a point
   pareto-agentx-qwen35-r*           AIPerf AgentX, 1800 s per setting (900 s was too noisy to rank settings), 3 seeds
+  extraranks-prefill-qwen35-r*      prefill throughput of PAR whose tail may open 1 or 2 more ranks, 5 seeds
+  extraranks-gsm8k-qwen35-r*        GSM8K for the settings in EXTRA_GSM8K (default: every extra-ranks setting), 7 runs
 PATCH.b64 as in ../dear/gen.py. Run with ../dem/run.sh <workdir> (label batch=dear).
 """
 import json, os, sys
@@ -21,7 +23,7 @@ ALL = SET["lbar"] + SET["par"]
 HEAD = r'''set -xuo pipefail
 cd /results/placement-router-tilemass
 mkdir -p /tmp/w/runs && cp -r $(ls -A | grep -vx runs) /tmp/w/ && cd /tmp/w
-echo "$PATCH" | base64 -d | tar xzf - && grep -q PROF_STEPS experiments/serve_run.py && grep -q "Hybrid models (Qwen3.5)" src/placement_router/plugin.py || { echo @@NOPATCH; exit 1; }
+echo "$PATCH" | base64 -d | tar xzf - && grep -q PROF_STEPS experiments/serve_run.py && grep -q "Hybrid models (Qwen3.5)" src/placement_router/plugin.py && grep -q EXTRA_RANKS src/placement_router/kernel.py || { echo @@NOPATCH; exit 1; }
 cat > experiments/agentxrun.py <<'PYEOF'
 ''' + AGENTX + r'''PYEOF
 bash experiments/run.sh || true
@@ -100,6 +102,14 @@ jobs += [job(f"pareto-agentx-qwen35-r{k}", "", REP0=str(k), SCRIPT="experiments/
 jobs += [job(f"pareto-prefill-qwen35-r{k}", SERVE, REP0=str(k), PROMPTS="text", N_REQ="64", PROMPT_LEN="4096",
              GEN_LEN="1", BATCH_TOK="16384", REPEATS="6", WARMUP="12", EVAL_TASKS="", SCRIPT="", MAX_LEN="",
              SETTINGS=",".join(["base"] + ALL + ["base2"])) for k in (0, 1, 2)]
+# PAR whose tail may open `n` more ranks, between PAR (0) and the any-rank tail (4)
+MASSES = ["keep1-mass0.6", "keep1-mass0.4", "keep1-mass0.2"]
+EXTRA = [f"{h}-penalty8-extra-ranks{n}-prefill-only" for n in (1, 2) for h in MASSES]
+jobs += [job(f"extraranks-prefill-qwen35-r{k}", SERVE, REP0=str(k), PROMPTS="text", N_REQ="64", PROMPT_LEN="4096",
+             GEN_LEN="1", BATCH_TOK="16384", REPEATS="6", WARMUP="12", EVAL_TASKS="", SCRIPT="", MAX_LEN="",
+             SETTINGS=",".join(["base"] + [h + RULES["par"] for h in MASSES] + EXTRA + ["base2"])) for k in range(5)]
+jobs += [job(f"extraranks-gsm8k-qwen35-r{k}", EVAL, REP0=str(k), EVAL_TASKS="gsm8k",
+             SETTINGS=os.environ.get("EXTRA_GSM8K") or ",".join(["base"] + EXTRA), **ACC) for k in range(7)]
 for j in jobs:
     json.dump(j, open(f"{W}/specs/{j['metadata']['name']}.json", "w"))
 open(f"{W}/queue.txt", "w").write("\n".join(j["metadata"]["name"] for j in jobs) + "\n")

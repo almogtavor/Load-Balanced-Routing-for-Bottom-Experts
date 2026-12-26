@@ -92,7 +92,7 @@ def rewrite_torch(logits: torch.Tensor, topk_ids: torch.Tensor, keep: int,
                   is_padding: torch.Tensor | None = None, mass: float = 0.0,
                   mass_norm: bool = False, any_rank: bool = False,
                   phys_rank: torch.Tensor | None = None, new_rank_cost: float = 0.0,
-                  distinct_cost: float = 0.0) -> torch.Tensor:
+                  distinct_cost: float = 0.0, extra_ranks: int = 0) -> torch.Tensor:
     """The reference rewrite. `logits` is `[T, E]`, `topk_ids` is `[T, k]`.
 
     Rank is `e * G // E`, which is the map `determine_expert_map` gives rank `r` the experts
@@ -113,7 +113,11 @@ def rewrite_torch(logits: torch.Tensor, topk_ids: torch.Tensor, keep: int,
     `distinct_cost` is DEAR: a tail pick of an expert no real row of the tile has picked yet pays
     this much more, so the tile reads fewer distinct experts' weights. With `mass` it is charged on
     the tail picks only, as the load penalty is.
+
+    `extra_ranks` (with `mass`) lets each row's tail open that many ranks its head is not sent to,
+    taken as the picks come: 0 is PAR, `n_ranks` the any-rank tail. Ceiling: the mass head only.
     """
+    assert not extra_ranks or mass, "extra_ranks needs the mass head"
     t, e = logits.shape
     k = topk_ids.shape[1]
     ids = topk_ids.long()
@@ -140,7 +144,8 @@ def rewrite_torch(logits: torch.Tensor, topk_ids: torch.Tensor, keep: int,
 
     if mass:
         return _mass_torch(logits, k, keep, lane, n_ranks, rows, tile, charge, place,
-                           mass, mass_norm, any_rank, distinct_cost, real, n.numel()).to(topk_ids.dtype)
+                           mass, mass_norm, any_rank, distinct_cost, real, n.numel(),
+                           extra_ranks).to(topk_ids.dtype)
     order = logits.gather(1, ids).argsort(dim=-1, descending=True)
     head = ids.gather(1, order[:, :keep])                              # [T, keep]
     if k <= keep:
@@ -178,7 +183,7 @@ def rewrite_torch(logits: torch.Tensor, topk_ids: torch.Tensor, keep: int,
 
 
 def _mass_torch(logits, k, keep, lane, n_ranks, rows, tile, charge, place, mass, norm,
-                any_rank=False, distinct_cost=0.0, real=None, n_tiles=1):
+                any_rank=False, distinct_cost=0.0, real=None, n_tiles=1, extra_ranks=0):
     """The per-token head, over the tile: one loop of `k` passes, the kernel's own.
 
     In each pass a row whose head is not complete takes its best free expert, and one whose
@@ -194,11 +199,13 @@ def _mass_torch(logits, k, keep, lane, n_ranks, rows, tile, charge, place, mass,
     hot = torch.full((z.shape[0], n_ranks), any_rank, dtype=torch.bool, device=z.device)
     taken = torch.zeros_like(z, dtype=torch.bool)
     cum = torch.zeros(z.shape[0], device=z.device)
+    opened = torch.zeros(z.shape[0], dtype=torch.long, device=z.device)  # ranks a row's tail has opened
     picks = []
     for i in range(k):
         head = (cum < mass) | (i < keep)
         free = z.masked_fill(taken, -float("inf"))
-        s = (free - charge()).masked_fill(~hot.gather(1, lane), -float("inf"))
+        s = (free - charge()).masked_fill(~(hot.gather(1, lane) | (opened < extra_ranks)[:, None]),
+                                          -float("inf"))
         if distinct_cost:
             used = torch.zeros(n_tiles, z.shape[1], device=z.device).index_add_(
                 0, tile, taken.float() * real[:, None]) > 0
@@ -207,6 +214,7 @@ def _mass_torch(logits, k, keep, lane, n_ranks, rows, tile, charge, place, mass,
         picks.append(pick)
         cum += p[rows, pick]
         taken[rows, pick] = True
+        opened += ~head & ~hot[rows, lane[rows, pick]]
         hot[rows, lane[rows, pick]] = True
         place(pick[:, None])
     return torch.stack(picks, 1)
@@ -310,7 +318,8 @@ if triton is not None:
                     HAS_PAD: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_EPLB: tl.constexpr,
                     LOAD_PENALTY: tl.constexpr = 0.0, MASS: tl.constexpr = 0.0,
                     MASS_NORM: tl.constexpr = False, ANY_RANK: tl.constexpr = False,
-                    NEW_RANK_COST: tl.constexpr = 0.0, DISTINCT_COST: tl.constexpr = 0.0):
+                    NEW_RANK_COST: tl.constexpr = 0.0, DISTINCT_COST: tl.constexpr = 0.0,
+                    EXTRA_RANKS: tl.constexpr = 0):
         """Top-k and the placement-aware rewrite, in one pass over a tile of `BLOCK_T` logit rows."""
         rows = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
         offs = tl.arange(0, BLOCK_E)
@@ -362,6 +371,8 @@ if triton is not None:
                 on_hot = ~taken & live[None, :]                        # every rank hot
             if LOAD_PENALTY != 0.0:
                 cnt = tl.zeros([BLOCK_G], tl.float32)
+            if EXTRA_RANKS != 0:
+                opened = tl.zeros([BLOCK_T], tl.int32)                 # ranks a row's tail has opened
             for i in range(K):
                 in_head = (i < KEEP) | (cum < MASS)
                 s = z
@@ -372,8 +383,13 @@ if triton is not None:
                     s = tl.where(used[None, :] != 0, s, s - DISTINCT_COST)
                 s = tl.where(in_head[:, None], z, s)
                 ok = live[None, :] & ~taken & (on_hot | in_head[:, None])
+                if EXTRA_RANKS != 0:
+                    # The tail may still open a rank the row is not sent to.
+                    ok = live[None, :] & ~taken & (on_hot | (in_head | (opened < EXTRA_RANKS))[:, None])
                 e = tl.argmax(tl.where(ok, s, -float("inf")), axis=1)
                 hit = offs[None, :] == e[:, None]
+                if EXTRA_RANKS != 0:
+                    opened += (~in_head & (tl.max((hit & on_hot).to(tl.int32), axis=1) == 0)).to(tl.int32)
                 taken = taken | hit
                 col = tl.where(hit, i, col)
                 re = e * N_RANKS // E
@@ -508,7 +524,7 @@ def select(logits: torch.Tensor, k: int, keep: int, n_ranks: int,
            indices_dtype: torch.dtype | None = None, load_penalty: float = 0.0,
            block_t: int = LOAD_TILE, mass: float = 0.0, mass_norm: bool = False,
            any_rank: bool = False, eplb: tuple | None = None, new_rank_cost: float = 0.0,
-           distinct_cost: float = 0.0):
+           distinct_cost: float = 0.0, extra_ranks: int = 0):
     """`(gate weights, ids)`. Triton where it can run, the reference everywhere else.
 
     `is_padding` is vLLM's `[T]` bool mask of cudagraph/DP padding rows, `scale` an optional
@@ -519,9 +535,10 @@ def select(logits: torch.Tensor, k: int, keep: int, n_ranks: int,
     `mass` and `mass_norm` make the head per token (see `_mass_torch`); 0.0 compiles them away.
     `any_rank` draws the tail from every rank, the ablation without placement. `eplb` is
     `(logical_to_physical_map, logical_replica_count, n_physical)`, EPLB's live placement, which
-    the load penalty then counts per row (see `eplb_ranks`). `new_rank_cost`, `distinct_cost`: see
-    `rewrite_torch`; the distinct cost shares the load penalty's tile.
+    the load penalty then counts per row (see `eplb_ranks`). `new_rank_cost`, `distinct_cost`,
+    `extra_ranks`: see `rewrite_torch`; the distinct cost shares the load penalty's tile.
     """
+    assert not extra_ranks or mass, "extra_ranks needs the mass head"
     if triton is not None and logits.is_cuda:
         logits = logits.contiguous()
         t, e = logits.shape
@@ -542,8 +559,8 @@ def select(logits: torch.Tensor, k: int, keep: int, n_ranks: int,
                 logits.stride(0), t, e, k, keep, n_ranks, bt, triton.next_power_of_2(e),
                 triton.next_power_of_2(n_ranks), is_padding is not None, scale is not None,
                 eplb is not None, float(load_penalty), float(mass), bool(mass_norm),
-                bool(any_rank), float(new_rank_cost), float(distinct_cost))
-        # Triton's Python dispatcher binds and hashes all 27 arguments on every call, about twice
+                bool(any_rank), float(new_rank_cost), float(distinct_cost), int(extra_ranks))
+        # Triton's Python dispatcher binds and hashes all 28 arguments on every call, about twice
         # the host time of default vLLM's compiled top-k. So the compiled kernel is kept under
         # everything Triton specializes on (dtypes, integer values, constexprs; pointers 16-byte
         # aligned) and later calls go to its launcher directly. Ceiling: this skips Triton's
@@ -562,7 +579,7 @@ def select(logits: torch.Tensor, k: int, keep: int, n_ranks: int,
     ids = rewrite_torch(logits, logits.topk(k, -1).indices, keep, n_ranks, load_penalty, block_t,
                         is_padding, mass, mass_norm, any_rank,
                         None if eplb is None else eplb_ranks(*eplb, n_ranks, logits.shape[0]),
-                        new_rank_cost, distinct_cost)
+                        new_rank_cost, distinct_cost, extra_ranks)
     w = gate_weights(logits, ids, renormalize=True)
     if scale is not None:
         w = w * scale[ids.long()].to(w.dtype)
@@ -690,6 +707,24 @@ def _check() -> None:
             assert bool((g.unsqueeze(2) == base[:, :keep].unsqueeze(1)).any(1).all()), "head"
         print(f"  any_rank keep={keep} mass={mass} fan-out {_fanout(ref, G, E).float().mean():.3f} "
               f"(default vLLM {_fanout(base, G, E).float().mean():.3f})")
+
+    # Extra ranks: 0 is PAR and G the any-rank tail, the kernel matches the reference, and one
+    # extra rank adds at most one rank to a row's fan-out.
+    for mass in (0.2, 0.4, 0.6):
+        kw = dict(load_penalty=8.0, mass=mass, mass_norm=True)
+        ref = lambda **x: rewrite_torch(z, base, 1, G, 8.0, 16, mass=mass, mass_norm=True, **x).long()
+        par, one = ref(), ref(extra_ranks=1)
+        assert torch.equal(ref(extra_ranks=G), ref(any_rank=True)), "extra_ranks=G is the any-rank tail"
+        assert int((_fanout(one, G, E) - _fanout(par, G, E)).max()) <= 1, "one extra rank"
+        assert _fanout(par, G, E).sum() < _fanout(one, G, E).sum() < _fanout(ref(any_rank=True), G, E).sum()
+        for dev in devs:
+            got = lambda n: select(z.to(dev), K, 1, G, extra_ranks=n, **kw)[1].cpu().long().sort(-1).values
+            assert torch.equal(got(0), select(z.to(dev), K, 1, G, **kw)[1].cpu().long().sort(-1).values)
+            same = (got(1) == one.sort(-1).values).all(-1)
+            assert same.float().mean() > 0.999, f"{dev} extra_ranks mass={mass} {same.float().mean():.4f}"
+        print(f"  extra ranks mass={mass} fan-out: PAR {_fanout(par, G, E).float().mean():.3f}, "
+              f"one extra rank {_fanout(one, G, E).float().mean():.3f}, "
+              f"any rank {_fanout(ref(any_rank=True), G, E).float().mean():.3f}")
 
     # The tile penalty, on a ragged last tile with padding in it. Padding is dropped by the
     # dispatch, so it must not move a real row's choice: flipping its logits must change nothing.

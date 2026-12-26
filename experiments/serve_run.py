@@ -203,7 +203,7 @@ def setting_env() -> tuple[int | None, float, float]:
 
     `base*` and `eplb` are default routing. Otherwise the name is
     `keep<k>[-fullmass<m>|-mass<m>][-penalty<p>][-sampled[-tau<t>]][-from-top<r>][-prefill-only]`
-    `[-any-rank][-coact[-loaded]-slack<x>][-with-eplb[-ranks]][-replicas][-default-load]`, e.g. `keep4-penalty8` or
+    `[-any-rank][-extra-ranks<n>][-coact[-loaded]-slack<x>][-with-eplb[-ranks]][-replicas][-default-load]`, e.g. `keep4-penalty8` or
     `keep1-mass0.6-penalty8-any-rank`, so one filename still identifies the run.
     """
     import re
@@ -215,7 +215,7 @@ def setting_env() -> tuple[int | None, float, float]:
     if setting.startswith(("base", "eplb")):
         for v in ("PLACEMENT_KEEP", "PLACEMENT_LOAD_PENALTY", "PLACEMENT_MASS", "PLACEMENT_MASS_NORM",
                   "PLACEMENT_TAU", "PLACEMENT_RANGE", "PLACEMENT_PREFILL_ONLY", "PLACEMENT_ANY_RANK", "PLACEMENT_NEW_RANK_COST",
-                  "PLACEMENT_DISTINCT_COST",
+                  "PLACEMENT_DISTINCT_COST", "PLACEMENT_EXTRA_RANKS",
                   "PLACEMENT_COACT", "PLACEMENT_COACT_LOAD", "PLACEMENT_EPLB_RANKS"):
             os.environ.pop(v, None)
         return None, 0.0, 0.0
@@ -235,6 +235,10 @@ def setting_env() -> tuple[int | None, float, float]:
     # `-new-rank-cost<x>`: the any-rank tail, with `x` more for a rank the token is not yet sent to.
     s, _, cost = s.partition("-new-rank-cost")
     os.environ["PLACEMENT_NEW_RANK_COST"] = cost or "0"
+    # `-extra-ranks<n>`: the mass rule's tail may open `n` ranks the head is not sent to.
+    m = re.search(r"-extra-ranks(\d+)", s)
+    os.environ["PLACEMENT_EXTRA_RANKS"] = m[1] if m else "0"
+    s = re.sub(r"-extra-ranks\d+", "", s)
     # `-any-rank`: the tail from every rank, picked by the load penalty alone.
     os.environ["PLACEMENT_ANY_RANK"] = "1" if "-any-rank" in s else "0"
     s = s.replace("-any-rank", "")
@@ -328,7 +332,7 @@ def _check() -> None:
         r = setting_env()
         return r, {k: os.environ.get("PLACEMENT_" + k) for k in
                    ("KEEP", "MASS_NORM", "TAU", "RANGE", "PREFILL_ONLY", "ANY_RANK", "COACT", "COACT_LOAD",
-                    "EPLB_RANKS", "NEW_RANK_COST", "DISTINCT_COST", "EPLB_REPLICAS", "EPLB_DEFAULT_LOAD")}
+                    "EPLB_RANKS", "NEW_RANK_COST", "DISTINCT_COST", "EXTRA_RANKS", "EPLB_REPLICAS", "EPLB_DEFAULT_LOAD")}
 
     assert env("base")[0] == (None, 0.0, 0.0)
     r, e = env("keep1-mass0.6-penalty8-any-rank")
@@ -356,6 +360,9 @@ def _check() -> None:
     assert e["EPLB_REPLICAS"] == "0" and env("eplb")[1]["EPLB_DEFAULT_LOAD"] == "0", e
     r, e = env("keep1-mass0.6-penalty8-coact-loaded-slack0.02")
     assert e["COACT"] == "runs/coact_mix-slack0.02.npy" and e["COACT_LOAD"] == "1", e
+    r, e = env("keep1-mass0.4-penalty8-extra-ranks1-prefill-only")
+    assert r == (1, 8.0, 0.4) and e["EXTRA_RANKS"] == "1" and e["PREFILL_ONLY"] == "1" and e["ANY_RANK"] == "0", e
+    assert env("keep1-mass0.4-penalty8")[1]["EXTRA_RANKS"] == "0"
     print("serve_run: setting names ok")
 
 
