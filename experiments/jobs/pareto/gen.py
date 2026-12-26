@@ -108,8 +108,14 @@ EXTRA = [f"{h}-penalty8-extra-ranks{n}-prefill-only" for n in (1, 2) for h in MA
 jobs += [job(f"extraranks-prefill-qwen35-r{k}", SERVE, REP0=str(k), PROMPTS="text", N_REQ="64", PROMPT_LEN="4096",
              GEN_LEN="1", BATCH_TOK="16384", REPEATS="6", WARMUP="12", EVAL_TASKS="", SCRIPT="", MAX_LEN="",
              SETTINGS=",".join(["base"] + [h + RULES["par"] for h in MASSES] + EXTRA + ["base2"])) for k in range(5)]
+# mass 0.3 joined after the first sweep: one extra rank costs 2.3 GSM8K points at mass 0.2 and none at mass 0.4
+jobs += [job(f"extraranks-mass03-prefill-qwen35-r{k}", SERVE, REP0=str(k), PROMPTS="text", N_REQ="64", PROMPT_LEN="4096",
+             GEN_LEN="1", BATCH_TOK="16384", REPEATS="6", WARMUP="12", EVAL_TASKS="", SCRIPT="", MAX_LEN="",
+             SETTINGS="base,keep1-mass0.3-penalty8-prefill-only,keep1-mass0.3-penalty8-extra-ranks1-prefill-only,base2")
+         for k in range(5)]
+# runs 7 to 9 are for a setting that joined late
 jobs += [job(f"extraranks-gsm8k-qwen35-r{k}", EVAL, REP0=str(k), EVAL_TASKS="gsm8k",
-             SETTINGS=os.environ.get("EXTRA_GSM8K") or ",".join(["base"] + EXTRA), **ACC) for k in range(7)]
+             SETTINGS=os.environ.get("EXTRA_GSM8K") or ",".join(["base"] + EXTRA), **ACC) for k in range(10)]
 for j in jobs:
     json.dump(j, open(f"{W}/specs/{j['metadata']['name']}.json", "w"))
 open(f"{W}/queue.txt", "w").write("\n".join(j["metadata"]["name"] for j in jobs) + "\n")
