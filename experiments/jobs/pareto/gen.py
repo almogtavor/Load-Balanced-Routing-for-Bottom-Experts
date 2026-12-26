@@ -5,6 +5,7 @@
   pareto-gsm8k-qwen35-r{1,2}        GSM8K again, since one GSM8K run swings by about a point
   pareto-agentx-qwen35-r*           AIPerf AgentX, 1800 s per setting (900 s was too noisy to rank settings), 3 seeds
   extraranks-prefill-qwen35-r*      prefill throughput of PAR whose tail may open 1 or 2 more ranks, 5 seeds
+  extraranks-*-to-*-prefill-qwen35-r*  the same throughput with the warm-up text of one kind and the timed text of another, 3 launches
   extraranks-gsm8k-qwen35-r*        GSM8K for the settings in EXTRA_GSM8K (default: every extra-ranks setting), 7 runs
 PATCH.b64 as in ../dear/gen.py. Run with ../dem/run.sh <workdir> (label batch=dear).
 """
@@ -113,6 +114,15 @@ jobs += [job(f"extraranks-mass03-prefill-qwen35-r{k}", SERVE, REP0=str(k), PROMP
              GEN_LEN="1", BATCH_TOK="16384", REPEATS="6", WARMUP="12", EVAL_TASKS="", SCRIPT="", MAX_LEN="",
              SETTINGS="base,keep1-mass0.3-penalty8-prefill-only,keep1-mass0.3-penalty8-extra-ranks1-prefill-only,base2")
          for k in range(5)]
+# the same settings when the timed text is one kind (prose, chat or code) and the warm-up text is another kind;
+# EPLB runs last, since it is the setting that learns from the warm-up
+PARTS = ["prose", "chat", "code"]
+jobs += [job(f"extraranks-{PARTS[(t + 1) % 3]}-to-{PARTS[t]}-prefill-qwen35-r{k}", SERVE, REP0=str(k), PROMPTS="text",
+             SHIFT=f"{(t + 1) % 3}:{t}", N_REQ="64", PROMPT_LEN="4096", GEN_LEN="1", BATCH_TOK="16384", REPEATS="6",
+             WARMUP="12", EVAL_TASKS="", SCRIPT="", MAX_LEN="",
+             SETTINGS=",".join(["base", "keep1-mass0.6" + RULES["par"]]
+                               + [f"keep1-mass{m}-penalty8-extra-ranks1-prefill-only" for m in (0.4, 0.3, 0.2)]
+                               + ["base2", "eplb"])) for t in range(3) for k in range(3)]
 # runs 7 to 9 are for a setting that joined late
 jobs += [job(f"extraranks-gsm8k-qwen35-r{k}", EVAL, REP0=str(k), EVAL_TASKS="gsm8k",
              SETTINGS=os.environ.get("EXTRA_GSM8K") or ",".join(["base"] + EXTRA), **ACC) for k in range(10)]
